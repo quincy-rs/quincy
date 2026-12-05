@@ -484,21 +484,22 @@ fn writer_task(
     use quincy_tun::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
     let batch_size = (u16::MAX as usize / mtu).min(IDEAL_BATCH_SIZE);
-    let send_buf_size = VIRTIO_NET_HDR_LEN * batch_size + batch_size * mtu;
 
+    // GRO merges same-flow packets in place, so each slot needs room for the
+    // virtio header plus a maximum-size coalesced packet. Slots are reused
+    // across batches: send_multiple completes its syscalls before returning,
+    // and GRO only swaps slots within this slice.
+    let buffer_size = 2 * VIRTIO_NET_HDR_LEN + u16::MAX as usize;
     let mut gro_table = GROTable::default();
-    let mut send_buf = BytesMut::with_capacity(send_buf_size);
 
     tokio::spawn(async move {
         let mut packet_buf: Vec<Packet> = Vec::with_capacity(batch_size);
-        let mut send_bufs: Vec<BytesMut> = Vec::with_capacity(batch_size);
+        let mut send_bufs: Vec<BytesMut> = (0..batch_size)
+            .map(|_| BytesMut::with_capacity(buffer_size))
+            .collect();
 
         loop {
-            // Release previous send_bufs to free refcounts before reserving.
-            send_bufs.clear();
             packet_buf.clear();
-
-            send_buf.reserve(send_buf_size);
 
             let num_packets = writer_channel_rx
                 .recv_many(&mut packet_buf, batch_size)
@@ -508,14 +509,20 @@ fn writer_task(
                 break;
             }
 
-            for packet in packet_buf.drain(..) {
-                send_buf.resize(VIRTIO_NET_HDR_LEN, 0);
-                send_buf.extend_from_slice(&packet);
-                send_bufs.push(send_buf.split());
+            // Reset only the slots used by this batch; capacity is preserved so
+            // GRO can coalesce into the same allocations every iteration.
+            for (buf, packet) in send_bufs.iter_mut().zip(packet_buf.drain(..)) {
+                buf.clear();
+                buf.resize(VIRTIO_NET_HDR_LEN, 0);
+                buf.extend_from_slice(&packet);
             }
 
             interface
-                .send_multiple(&mut gro_table, &mut send_bufs, VIRTIO_NET_HDR_LEN)
+                .send_multiple(
+                    &mut gro_table,
+                    &mut send_bufs[..num_packets],
+                    VIRTIO_NET_HDR_LEN,
+                )
                 .await
                 .inspect_err(|e| error!("failed to send packet to interface: {e}"))?;
         }
